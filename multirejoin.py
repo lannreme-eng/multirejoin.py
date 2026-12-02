@@ -1,0 +1,593 @@
+#!/data/data/com.termux/files/usr/bin/python
+import os
+import re
+import sys
+import time
+import json
+import glob
+import hashlib
+import urllib.request
+import subprocess
+from datetime import datetime
+
+# === KONFIGURASI LINK DEFAULT ===
+DEFAULT_GOFILE_URL = "https://gofile.io/d/54Y9FfVM"
+DEFAULT_LAUNCHER_URL = "https://www.mediafire.com/file/y8m4nm8g0gpf33r/Smart+Launcher+v6.6+build+018+(Premium).apk/file"
+
+CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
+USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
+CHECK_INTERVAL = 8
+LAUNCH_DELAY = 6
+LEFT_SIDEBAR_MARGIN = 55
+
+DISCONNECT_KEYWORDS = [
+    "Disconnected",
+    "Connection lost",
+    "Sending disconnect",
+    "Client:Disconnect",
+    "Error code: 277",
+    "Error code: 267",
+]
+
+G, Y, R, C, B, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[94m", "\033[0m"
+
+
+def run_cmd(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def normalize_url(url):
+    url = url.strip()
+    if url.lower().startswith("https://"):
+        return "https://" + url[8:]
+    if url.lower().startswith("http://"):
+        return "http://" + url[7:]
+    return url
+
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "gofile_url": DEFAULT_GOFILE_URL,
+        "launcher_url": DEFAULT_LAUNCHER_URL,
+        "roblox_pkgs": [],
+        "place_id": "",
+        "private_link": "",
+        "restart_minutes": 0,
+        "webhook_url": "",
+    }
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def log(level, msg):
+    now = datetime.now().strftime("%H:%M:%S")
+    color = {"INFO": C, "OK": G, "WARN": Y, "ERR": R}.get(level, W)
+    print(f"[{now}] {color}[{level}]{W} {msg}")
+
+
+# === EKSTRAKTOR MEDIAFIRE & GOFILE ===
+def resolve_mediafire_url(mf_url):
+    mf_url = normalize_url(mf_url)
+    req = urllib.request.Request(mf_url, headers={"User-Agent": USER_AGENT})
+    html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+    patterns = [
+        r'id="downloadButton"[^>]+href=["\'](https://[^"\']+)["\']',
+        r'aria-label="Download file"[^>]+href=["\'](https://[^"\']+)["\']',
+        r'href=["\'](https://download\d*\.mediafire\.com/[^"\']+)["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, html)
+        if m:
+            return m.group(1)
+    raise RuntimeError("Gagal mengambil direct link dari MediaFire.")
+
+
+def get_gofile_salt():
+    try:
+        req = urllib.request.Request("https://gofile.io/dist/js/wt.obf.js", headers={"User-Agent": USER_AGENT})
+        js_code = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", errors="ignore")
+        matches = re.findall(r'["\']([0-9a-f]{16,64})["\']', js_code)
+        if matches:
+            return matches[-1]
+    except Exception:
+        pass
+    return "12af056dacea0b"
+
+
+def build_wt(token, salt, offset=0):
+    time_slot = (int(time.time()) // 14400) - offset
+    raw = f"{USER_AGENT}::en-US::{token}::{time_slot}::{salt}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def get_gofile_guest_token():
+    req = urllib.request.Request(
+        "https://api.gofile.io/accounts",
+        data=b"",
+        headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"},
+        method="POST",
+    )
+    resp = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+    if resp.get("status") == "ok":
+        return resp["data"]["token"]
+    raise RuntimeError("Gagal membuat token tamu Gofile.")
+
+
+def fetch_gofile_apks(folder_url, max_files=3):
+    m = re.search(r"gofile\.io/d/([a-zA-Z0-9]+)", folder_url)
+    if not m:
+        raise ValueError("Format link folder Gofile tidak valid.")
+    content_id = m.group(1)
+    token = get_gofile_guest_token()
+    salt = get_gofile_salt()
+
+    data = None
+    for offset in (0, 1):
+        wt = build_wt(token, salt, offset=offset)
+        api_url = f"https://api.gofile.io/contents/{content_id}?cache=true&sortField=name&sortDirection=1"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Authorization": f"Bearer {token}",
+                "Cookie": f"accountToken={token}",
+                "X-Website-Token": wt,
+                "X-BL": "en-US",
+            },
+        )
+        res = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+        if res.get("status") == "ok":
+            data = res["data"]
+            break
+
+    if not data:
+        raise RuntimeError("Gagal membaca isi folder Gofile.")
+
+    apk_items = []
+    for item in data.get("children", {}).values():
+        if item.get("type") == "file" and item.get("name", "").lower().endswith(".apk"):
+            apk_items.append((item["name"], item["link"]))
+    apk_items.sort(key=lambda x: x[0])
+    return apk_items[:max_files], token
+
+
+def download_file(url, dest_path, label, gofile_token=None):
+    log("INFO", f"Mengunduh {label}...")
+    auth_header = ""
+    if gofile_token:
+        auth_header = f'-H "Authorization: Bearer {gofile_token}" -H "Cookie: accountToken={gofile_token}"'
+    cmd = f'curl -L -A "{USER_AGENT}" {auth_header} --progress-bar "{url}" -o "{dest_path}"'
+    code = os.system(cmd)
+    if code != 0 or not os.path.exists(dest_path) or os.path.getsize(dest_path) < 500000:
+        log("ERR", f"Gagal mengunduh {label}.")
+        return False
+    log("OK", f"{label} selesai ({os.path.getsize(dest_path) // (1024 * 1024)} MB).")
+    return True
+
+
+# === HELPER SISTEM & WINDOW ===
+def get_installed_packages():
+    out = run_cmd("pm list packages")
+    return set(line.replace("package:", "").strip() for line in out.splitlines() if line.startswith("package:"))
+
+
+def detect_roblox_packages():
+    all_pkgs = get_installed_packages()
+    return sorted([p for p in all_pkgs if "roblox" in p.lower()])[:3]
+
+
+def install_apk_and_detect_pkg(apk_path, label):
+    before = get_installed_packages()
+    log("INFO", f"Menginstal {label}...")
+    res = run_cmd(f'pm install -r -g "{apk_path}"')
+    if "Success" not in res:
+        log("ERR", f"Gagal instal {label}: {res}")
+        return None
+    diff = list(get_installed_packages() - before)
+    if diff:
+        log("OK", f"{label} terinstal -> {diff[0]}")
+        return diff[0]
+    return "ALREADY_INSTALLED"
+
+
+def set_default_launcher(launcher_pkg):
+    if not launcher_pkg or launcher_pkg == "ALREADY_INSTALLED":
+        sl_pkgs = [p for p in get_installed_packages() if "ginlemon.flower" in p]
+        launcher_pkg = sl_pkgs[0] if sl_pkgs else None
+    if launcher_pkg:
+        out = run_cmd(f"cmd package resolve-activity --brief -c android.intent.category.HOME {launcher_pkg}")
+        lines = [l.strip() for l in out.splitlines() if "/" in l]
+        if lines:
+            run_cmd(f"cmd package set-home-activity {lines[-1]}")
+            log("OK", f"Default Home diatur ke {lines[-1]}")
+
+
+def enable_freeform_mode():
+    run_cmd("settings put global enable_freeform_support 1")
+    run_cmd("settings put global force_resizable_activities 1")
+    run_cmd("settings put secure force_resizable_activities 1")
+    run_cmd("wm density 200")
+
+
+def get_screen_slots():
+    size_out = run_cmd("wm size")
+    match = re.findall(r"(\d+)x(\d+)", size_out)
+    width, height = (int(match[-1][0]), int(match[-1][1])) if match else (720, 1280)
+    if width > height:
+        width, height = height, width
+    h_third = height // 3
+    return [
+        (LEFT_SIDEBAR_MARGIN, 0, width, h_third),
+        (LEFT_SIDEBAR_MARGIN, h_third, width, h_third * 2),
+        (LEFT_SIDEBAR_MARGIN, h_third * 2, width, height),
+    ]
+
+
+def get_task_id(pkg):
+    for cmd in ("am stack list", "dumpsys activity activities"):
+        out = run_cmd(cmd)
+        for line in out.splitlines():
+            if pkg in line:
+                m = re.search(r"taskId=(\d+)", line) or re.search(r"Task\{#(\d+)", line)
+                if m:
+                    return m.group(1)
+    return None
+
+
+def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
+    x1, y1, x2, y2 = bounds
+    if force_restart:
+        run_cmd(f"am force-stop {pkg}")
+        time.sleep(1.5)
+
+    if deep_link:
+        run_cmd(f'am start --windowingMode 5 -a android.intent.action.VIEW -d "{deep_link}" {pkg}')
+    else:
+        run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+        time.sleep(1)
+        run_cmd(f"am start --windowingMode 5 -p {pkg}")
+
+    time.sleep(2.5)
+    tid = get_task_id(pkg)
+    if tid:
+        run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
+
+
+def is_running(pkg):
+    return run_cmd(f"pidof {pkg}") != ""
+
+
+def get_latest_log(pkg):
+    files = glob.glob(f"/data/data/{pkg}/files/appData/logs/*.log")
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def send_webhook(url, text):
+    if not url:
+        return
+    try:
+        payload = json.dumps({"content": text}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=8)
+    except Exception:
+        pass
+
+
+def parse_target_link(raw):
+    raw = raw.strip()
+    if raw.isdigit():
+        return raw, f"roblox://placeId={raw}"
+    m_share = re.search(r"roblox\.com/share\?code=([a-zA-Z0-9_-]+)", raw)
+    if m_share:
+        return "PrivateServer", raw
+    m_game = re.search(r"/games/(\d+)", raw) or re.search(r"placeId=(\d+)", raw)
+    if m_game:
+        pid = m_game.group(1)
+        if "privateServerLinkCode=" in raw:
+            return pid, raw
+        return pid, f"roblox://placeId={pid}"
+    return None, None
+
+
+# === FITUR TIAP MENU ===
+def menu_auto_setup_apk(cfg):
+    print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL 4 APK ---{W}")
+    gf_in = input(f"Link Folder Gofile [Enter = default]: ").strip()
+    gofile_url = normalize_url(gf_in) if gf_in else cfg.get("gofile_url", DEFAULT_GOFILE_URL)
+
+    lnc_in = input(f"Link APK Launcher [Enter = Smart Launcher default]: ").strip()
+    launcher_url = normalize_url(lnc_in) if lnc_in else cfg.get("launcher_url", DEFAULT_LAUNCHER_URL)
+
+    dl_dir = "/sdcard/Download/AutoRejoinAPK"
+    os.makedirs(dl_dir, exist_ok=True)
+
+    try:
+        selected_apks, gf_token = fetch_gofile_apks(gofile_url, max_files=3)
+    except Exception as e:
+        log("ERR", str(e))
+        input("\nTekan Enter untuk kembali ke menu...")
+        return
+
+    detected = []
+    for idx, (fname, flink) in enumerate(selected_apks, 1):
+        dest = os.path.join(dl_dir, f"roblox_{idx}.apk")
+        if download_file(flink, dest, f"Roblox {idx} ({fname})", gofile_token=gf_token):
+            pkg = install_apk_and_detect_pkg(dest, f"Roblox {idx}")
+            if pkg and pkg != "ALREADY_INSTALLED":
+                detected.append(pkg)
+
+    if launcher_url:
+        lnc_dest = os.path.join(dl_dir, "launcher.apk")
+        try:
+            direct_lnc = resolve_mediafire_url(launcher_url) if "mediafire.com" in launcher_url else launcher_url
+            if download_file(direct_lnc, lnc_dest, "Smart Launcher"):
+                l_pkg = install_apk_and_detect_pkg(lnc_dest, "Smart Launcher")
+                set_default_launcher(l_pkg)
+        except Exception as e:
+            log("WARN", f"Launcher dilewati: {e}")
+
+    if len(detected) < 3:
+        detected = detect_roblox_packages()
+
+    cfg["gofile_url"] = gofile_url
+    cfg["launcher_url"] = launcher_url
+    cfg["roblox_pkgs"] = detected
+    save_config(cfg)
+    log("OK", f"Setup selesai! Terdeteksi {len(detected)} aplikasi Roblox.")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_open_tile_only(cfg):
+    print(f"\n{C}--- [3] BUKA & RAPIKAN 3 LAYAR ROBLOX (LOGIN MANUAL) ---{W}")
+    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    if len(pkgs) < 3:
+        log("ERR", "Belum ada 3 aplikasi Roblox terinstal. Jalankan Menu [2] dulu.")
+        input("\nTekan Enter untuk kembali...")
+        return
+
+    cfg["roblox_pkgs"] = pkgs
+    save_config(cfg)
+
+    enable_freeform_mode()
+    slots = get_screen_slots()
+    for idx, pkg in enumerate(pkgs):
+        log("INFO", f"Membuka & merapikan Window {idx + 1} ({pkg})...")
+        open_and_tile_roblox(pkg, slots[idx], deep_link=None, force_restart=True)
+        time.sleep(LAUNCH_DELAY)
+
+    log("OK", "3 jendela Roblox sudah tertata atas-tengah-bawah. Silakan buat/login akun manual.")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_set_map(cfg):
+    print(f"\n{C}--- [4] ATUR ID MAP / PRIVATE SERVER ---{W}")
+    raw = input("Masukkan ID Map atau Link Map / Private Server: ").strip()
+    pid, dlink = parse_target_link(raw)
+    if not pid:
+        log("ERR", "Format ID Map atau Link tidak dikenali.")
+    else:
+        cfg["place_id"] = pid
+        cfg["deep_link"] = dlink
+        save_config(cfg)
+        log("OK", f"Target Map tersimpan -> ID: {pid}")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_set_restart_timer(cfg):
+    print(f"\n{C}--- [5] KONFIGURASI AUTO-RESTART BERKALA ---{W}")
+    val = input("Restart paksa semua Roblox tiap berapa menit? (0 = mati / hanya saat force close): ").strip()
+    if val.isdigit():
+        cfg["restart_minutes"] = int(val)
+        save_config(cfg)
+        log("OK", f"Auto-restart diatur ke {val} menit.")
+    else:
+        log("ERR", "Masukkan angka saja.")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def menu_set_webhook(cfg):
+    print(f"\n{C}--- [6] KONFIGURASI DISCORD WEBHOOK ---{W}")
+    wh = input("Tempel URL Webhook Discord (kosongkan lalu Enter untuk mematikan): ").strip()
+    cfg["webhook_url"] = wh
+    save_config(cfg)
+    log("OK", "Webhook diperbarui.")
+    input("\nTekan Enter untuk kembali ke menu...")
+
+
+def render_status_table(pkgs, counts, statuses, place_id, start_ts):
+    os.system("clear")
+    uptime = int(time.time() - start_ts)
+    mins, secs = divmod(uptime, 60)
+    print(f"{C}============================================================{W}")
+    print(f"{G}        AUTO REJOIN ACTIVE  |  MAP: {place_id}  |  {mins:02d}m {secs:02d}s{W}")
+    print(f"{C}============================================================{W}")
+    print(f"+--------+--------------------------+--------+-------------+")
+    print(f"| Window | Package                  | Rejoin | Status      |")
+    print(f"+--------+--------------------------+--------+-------------+")
+    for i, pkg in enumerate(pkgs):
+        short_pkg = (pkg[:22] + "..") if len(pkg) > 24 else pkg.ljust(24)
+        st = statuses[i]
+        st_color = G if st == "Running" else (Y if st == "Rejoining" else R)
+        print(f"|   W{i+1}   | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
+    print(f"+--------+--------------------------+--------+-------------+")
+    print(f"{Y}Tekan CTRL + C untuk berhenti dan kembali ke menu utama.{W}\n")
+
+
+def menu_start_rejoin(cfg):
+    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    if len(pkgs) < 3:
+        log("ERR", "Aplikasi Roblox kurang dari 3. Jalankan Menu [2] terlebih dahulu.")
+        input("\nTekan Enter untuk kembali...")
+        return
+
+    place_id = cfg.get("place_id", "")
+    deep_link = cfg.get("deep_link", "")
+    if not place_id or not deep_link:
+        raw = input("Belum ada Map ID. Masukkan ID Map / Link Map sekarang: ").strip()
+        place_id, deep_link = parse_target_link(raw)
+        if not place_id:
+            log("ERR", "ID Map tidak valid!")
+            input("\nTekan Enter untuk kembali...")
+            return
+        cfg["place_id"] = place_id
+        cfg["deep_link"] = deep_link
+        save_config(cfg)
+
+    enable_freeform_mode()
+    slots = get_screen_slots()
+    counts = [0, 0, 0]
+    statuses = ["Starting", "Starting", "Starting"]
+    log_positions = [{}, {}, {}]
+    last_periodic_restart = time.time()
+    restart_sec = cfg.get("restart_minutes", 0) * 60
+    webhook = cfg.get("webhook_url", "")
+    start_ts = time.time()
+
+    for idx, pkg in enumerate(pkgs):
+        render_status_table(pkgs, counts, statuses, place_id, start_ts)
+        open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=False)
+        statuses[idx] = "Running"
+        lf = get_latest_log(pkg)
+        if lf and os.path.exists(lf):
+            log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
+        time.sleep(LAUNCH_DELAY)
+
+    try:
+        while True:
+            # Cek auto-restart berkala jika diaktifkan
+            if restart_sec > 0 and (time.time() - last_periodic_restart) >= restart_sec:
+                for idx, pkg in enumerate(pkgs):
+                    statuses[idx] = "Rejoining"
+                    counts[idx] += 1
+                    render_status_table(pkgs, counts, statuses, place_id, start_ts)
+                    open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    statuses[idx] = "Running"
+                    time.sleep(LAUNCH_DELAY)
+                last_periodic_restart = time.time()
+
+            for idx, pkg in enumerate(pkgs):
+                need_rejoin = False
+                reason = ""
+
+                if not is_running(pkg):
+                    need_rejoin = True
+                    reason = "Force Close"
+                else:
+                    curr_log = get_latest_log(pkg)
+                    if curr_log:
+                        prev_file = log_positions[idx].get("file")
+                        prev_pos = log_positions[idx].get("pos", 0) if prev_file == curr_log else 0
+                        try:
+                            with open(curr_log, "r", errors="ignore") as f:
+                                f.seek(prev_pos)
+                                chunk = f.read()
+                                log_positions[idx] = {"file": curr_log, "pos": f.tell()}
+                            if any(k in chunk for k in DISCONNECT_KEYWORDS):
+                                need_rejoin = True
+                                reason = "Disconnect"
+                        except Exception:
+                            pass
+
+                if need_rejoin:
+                    statuses[idx] = "Rejoining"
+                    counts[idx] += 1
+                    render_status_table(pkgs, counts, statuses, place_id, start_ts)
+                    send_webhook(webhook, f"⚠️ **Window {idx+1}** (`{pkg}`) terkena **{reason}**. Rejoin ke-{counts[idx]}...")
+                    open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    statuses[idx] = "Running"
+                    lf = get_latest_log(pkg)
+                    if lf and os.path.exists(lf):
+                        log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
+                    time.sleep(LAUNCH_DELAY)
+                else:
+                    statuses[idx] = "Running"
+
+            render_status_table(pkgs, counts, statuses, place_id, start_ts)
+            time.sleep(CHECK_INTERVAL)
+
+    except KeyboardInterrupt:
+        print(f"\n{Y}Monitoring dijeda. Kembali ke menu utama...{W}")
+        time.sleep(1)
+
+
+# === TAMPILAN MENU UTAMA ===
+def show_banner_and_menu(cfg):
+    os.system("clear")
+    pkgs_count = len(cfg.get("roblox_pkgs") or detect_roblox_packages())
+    map_display = cfg.get("place_id") or "Belum diatur"
+    timer_display = f"{cfg.get('restart_minutes', 0)} Menit" if cfg.get("restart_minutes", 0) > 0 else "Mati"
+    wh_display = "Aktif" if cfg.get("webhook_url") else "Mati"
+
+    print(f"{C}=================================================={W}")
+    print(f"{G}  ____  _____     _  ___ ___ _   _   _____ ___   {W}")
+    print(f"{G} |  _ \\| ____|   | |/ _ \\_ _| \\ | | |___ // / \\  {W}")
+    print(f"{G} | |_) |  _|  _  | | | | | ||  \\| |   |_ \\\\ \\ /  {W}")
+    print(f"{G} |  _ <| |___| |_| | |_| | || |\\  |  ___) |\\ V   {W}")
+    print(f"{G} |_| \\_\\_____|\\___/ \\___/___|_| \\_| |____/  \\_/  {W}")
+    print(f"{C}       3-WINDOW CLOUD PHONE AUTO REJOIN CLI       {W}")
+    print(f"{C}=================================================={W}")
+    print(f" Roblox Terdeteksi : {G}{pkgs_count}/3 APK{W}")
+    print(f" Target Map ID     : {G}{map_display}{W}")
+    print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
+    print(f"{C}--------------------------------------------------{W}")
+    print(f"  {G}[1]{W} Start Auto Rejoin (3 Layar + Tabel Status)")
+    print(f"  {G}[2]{W} Auto Download & Install (3 Roblox + Launcher)")
+    print(f"  {G}[3]{W} Buka & Rapikan 3 Roblox Saja (Buat/Login Akun)")
+    print(f"  {G}[4]{W} Atur ID Map / Link Private Server")
+    print(f"  {G}[5]{W} Konfigurasi Auto-Restart Timer")
+    print(f"  {G}[6]{W} Konfigurasi Discord Webhook")
+    print(f"  {R}[7]{W} Keluar")
+    print(f"{C}=================================================={W}")
+
+
+def main():
+    if os.geteuid() != 0:
+        print(f"{R}[ERROR] Jalankan script ini dengan akses Root (su -c)!{W}")
+        sys.exit(1)
+
+    cfg = load_config()
+    if not cfg.get("roblox_pkgs"):
+        cfg["roblox_pkgs"] = detect_roblox_packages()
+        save_config(cfg)
+
+    while True:
+        show_banner_and_menu(cfg)
+        choice = input("\nPilih menu (1-7): ").strip()
+
+        if choice == "1":
+            menu_start_rejoin(cfg)
+        elif choice == "2":
+            menu_auto_setup_apk(cfg)
+        elif choice == "3":
+            menu_open_tile_only(cfg)
+        elif choice == "4":
+            menu_set_map(cfg)
+        elif choice == "5":
+            menu_set_restart_timer(cfg)
+        elif choice == "6":
+            menu_set_webhook(cfg)
+        elif choice == "7":
+            print(f"{Y}Keluar dari tools.{W}")
+            break
+        else:
+            print(f"{R}Pilihan tidak valid.{W}")
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
