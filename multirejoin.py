@@ -29,7 +29,15 @@ DISCONNECT_KEYWORDS = [
     "Error code: 267",
 ]
 
-G, Y, R, C, B, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[94m", "\033[0m"
+EXCLUDED_PKGS = {
+    "com.termux",
+    "com.termux.api",
+    "com.termux.boot",
+    "com.topjohnwu.magisk",
+    "me.weishu.kernelsu",
+}
+
+G, Y, R, C, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[0m"
 
 
 def run_cmd(cmd):
@@ -57,7 +65,7 @@ def load_config():
         "launcher_url": DEFAULT_LAUNCHER_URL,
         "roblox_pkgs": [],
         "place_id": "",
-        "private_link": "",
+        "deep_link": "",
         "restart_minutes": 0,
         "webhook_url": "",
     }
@@ -175,15 +183,27 @@ def download_file(url, dest_path, label, gofile_token=None):
     return True
 
 
-# === HELPER SISTEM & WINDOW ===
-def get_installed_packages():
-    out = run_cmd("pm list packages")
+# === DETEKSI PAKET & AKTIVITAS LAUNCHER ===
+def get_installed_packages(third_party_only=False):
+    flag = "-3" if third_party_only else ""
+    out = run_cmd(f"pm list packages {flag}")
     return set(line.replace("package:", "").strip() for line in out.splitlines() if line.startswith("package:"))
 
 
 def detect_roblox_packages():
-    all_pkgs = get_installed_packages()
-    return sorted([p for p in all_pkgs if "roblox" in p.lower()])[:3]
+    all_3rd = get_installed_packages(third_party_only=True)
+    # Prioritas 1: Paket yang mengandung kata 'roblox' atau 'clien'
+    rblx = sorted([p for p in all_3rd if ("roblox" in p.lower() or "clien" in p.lower()) and p not in EXCLUDED_PKGS])
+    if len(rblx) >= 3:
+        return rblx[:3]
+
+    # Prioritas 2: Semua aplikasi pihak ketiga selain Termux & Smart Launcher
+    others = sorted([
+        p for p in all_3rd
+        if p not in EXCLUDED_PKGS and "ginlemon" not in p.lower() and "launcher" not in p.lower() and "ugphone" not in p.lower()
+    ])
+    combined = rblx + [p for p in others if p not in rblx]
+    return combined[:3]
 
 
 def install_apk_and_detect_pkg(apk_path, label):
@@ -212,11 +232,22 @@ def set_default_launcher(launcher_pkg):
             log("OK", f"Default Home diatur ke {lines[-1]}")
 
 
+def get_launcher_activity(pkg):
+    out = run_cmd(f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}")
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if "/" in line and not line.lower().startswith("priority"):
+            return line
+    return f"{pkg}/com.roblox.client.startup.ActivitySplash"
+
+
+# === PENGATUR FREEFORM MULTI-WINDOW & TATA LETAK ===
 def enable_freeform_mode():
     run_cmd("settings put global enable_freeform_support 1")
     run_cmd("settings put global force_resizable_activities 1")
     run_cmd("settings put secure force_resizable_activities 1")
-    run_cmd("wm density 200")
+    run_cmd("settings put global enable_non_resizable_multi_window 1")
+    run_cmd("wm density 180")
 
 
 def get_screen_slots():
@@ -234,41 +265,58 @@ def get_screen_slots():
 
 
 def get_task_id(pkg):
-    for cmd in ("am stack list", "dumpsys activity activities"):
+    for cmd in ("dumpsys activity activities", "am stack list"):
         out = run_cmd(cmd)
         for line in out.splitlines():
-            if pkg in line:
-                m = re.search(r"taskId=(\d+)", line) or re.search(r"Task\{#(\d+)", line)
+            if pkg in line and ("Task{" in line or "taskId=" in line):
+                m = re.search(r"#(\d+)", line) or re.search(r"taskId=(\d+)", line)
                 if m:
                     return m.group(1)
     return None
 
 
-def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
+def resize_task_window(pkg, bounds):
     x1, y1, x2, y2 = bounds
+    tid = get_task_id(pkg)
+    if not tid:
+        return False
+    # Paksa masuk windowingMode 5 (Freeform) lalu atur koordinatnya
+    run_cmd(f"am task set-windowing-mode {tid} 5")
+    run_cmd(f"cmd activity task set-windowing-mode {tid} 5")
+    time.sleep(0.3)
+    run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
+    run_cmd(f"cmd activity task resize {tid} {x1} {y1} {x2} {y2}")
+    return True
+
+
+def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
     if force_restart:
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
 
     if deep_link:
-        run_cmd(f'am start --windowingMode 5 -a android.intent.action.VIEW -d "{deep_link}" {pkg}')
+        # Buka langsung ke map target dalam mode Freeform
+        run_cmd(f'am start -a android.intent.action.VIEW -d "{deep_link}" -p {pkg} --windowingMode 5')
     else:
-        run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
-        time.sleep(1)
-        run_cmd(f"am start --windowingMode 5 -p {pkg}")
+        # Buka aplikasi Roblox saja menggunakan nama Activity resminya
+        act = get_launcher_activity(pkg)
+        res = run_cmd(f"am start -n {act} --windowingMode 5")
+        if "Error" in res:
+            run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
-    time.sleep(2.5)
-    tid = get_task_id(pkg)
-    if tid:
-        run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
+    time.sleep(3.5)
+    resize_task_window(pkg, bounds)
 
 
 def is_running(pkg):
-    return run_cmd(f"pidof {pkg}") != ""
+    if run_cmd(f"pidof {pkg}") != "":
+        return True
+    out = run_cmd(f"ps -A | grep -F '{pkg}' | grep -v grep")
+    return out != ""
 
 
 def get_latest_log(pkg):
-    files = glob.glob(f"/data/data/{pkg}/files/appData/logs/*.log")
+    files = glob.glob(f"/data/data/{pkg}/files/appData/logs/*.log") + glob.glob(f"/sdcard/Android/data/{pkg}/files/appData/logs/*.log")
     return max(files, key=os.path.getmtime) if files else None
 
 
@@ -307,10 +355,10 @@ def parse_target_link(raw):
 # === FITUR TIAP MENU ===
 def menu_auto_setup_apk(cfg):
     print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL 4 APK ---{W}")
-    gf_in = input(f"Link Folder Gofile [Enter = default]: ").strip()
+    gf_in = input("Link Folder Gofile [Enter = default]: ").strip()
     gofile_url = normalize_url(gf_in) if gf_in else cfg.get("gofile_url", DEFAULT_GOFILE_URL)
 
-    lnc_in = input(f"Link APK Launcher [Enter = Smart Launcher default]: ").strip()
+    lnc_in = input("Link APK Launcher [Enter = Smart Launcher default]: ").strip()
     launcher_url = normalize_url(lnc_in) if lnc_in else cfg.get("launcher_url", DEFAULT_LAUNCHER_URL)
 
     dl_dir = "/sdcard/Download/AutoRejoinAPK"
@@ -348,15 +396,15 @@ def menu_auto_setup_apk(cfg):
     cfg["launcher_url"] = launcher_url
     cfg["roblox_pkgs"] = detected
     save_config(cfg)
-    log("OK", f"Setup selesai! Terdeteksi {len(detected)} aplikasi Roblox.")
+    log("OK", f"Setup selesai! Paket terdeteksi: {', '.join(detected)}")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
 def menu_open_tile_only(cfg):
     print(f"\n{C}--- [3] BUKA & RAPIKAN 3 LAYAR ROBLOX (LOGIN MANUAL) ---{W}")
-    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
     if len(pkgs) < 3:
-        log("ERR", "Belum ada 3 aplikasi Roblox terinstal. Jalankan Menu [2] dulu.")
+        log("ERR", f"Baru terdeteksi {len(pkgs)} aplikasi. Jalankan Menu [2] terlebih dahulu.")
         input("\nTekan Enter untuk kembali...")
         return
 
@@ -369,6 +417,10 @@ def menu_open_tile_only(cfg):
         log("INFO", f"Membuka & merapikan Window {idx + 1} ({pkg})...")
         open_and_tile_roblox(pkg, slots[idx], deep_link=None, force_restart=True)
         time.sleep(LAUNCH_DELAY)
+
+    # Rapikan ulang posisi ketiga jendela sekali lagi setelah semua terbuka
+    for idx, pkg in enumerate(pkgs):
+        resize_task_window(pkg, slots[idx])
 
     log("OK", "3 jendela Roblox sudah tertata atas-tengah-bawah. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
@@ -416,25 +468,26 @@ def render_status_table(pkgs, counts, statuses, place_id, start_ts):
     print(f"{C}============================================================{W}")
     print(f"{G}        AUTO REJOIN ACTIVE  |  MAP: {place_id}  |  {mins:02d}m {secs:02d}s{W}")
     print(f"{C}============================================================{W}")
-    print(f"+--------+--------------------------+--------+-------------+")
-    print(f"| Window | Package                  | Rejoin | Status      |")
-    print(f"+--------+--------------------------+--------+-------------+")
+    print("+--------+--------------------------+--------+-------------+")
+    print("| Window | Package                  | Rejoin | Status      |")
+    print("+--------+--------------------------+--------+-------------+")
     for i, pkg in enumerate(pkgs):
         short_pkg = (pkg[:22] + "..") if len(pkg) > 24 else pkg.ljust(24)
         st = statuses[i]
         st_color = G if st == "Running" else (Y if st == "Rejoining" else R)
         print(f"|   W{i+1}   | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
-    print(f"+--------+--------------------------+--------+-------------+")
+    print("+--------+--------------------------+--------+-------------+")
     print(f"{Y}Tekan CTRL + C untuk berhenti dan kembali ke menu utama.{W}\n")
 
 
 def menu_start_rejoin(cfg):
-    pkgs = cfg.get("roblox_pkgs") or detect_roblox_packages()
+    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
     if len(pkgs) < 3:
         log("ERR", "Aplikasi Roblox kurang dari 3. Jalankan Menu [2] terlebih dahulu.")
         input("\nTekan Enter untuk kembali...")
         return
 
+    cfg["roblox_pkgs"] = pkgs
     place_id = cfg.get("place_id", "")
     deep_link = cfg.get("deep_link", "")
     if not place_id or not deep_link:
@@ -467,9 +520,11 @@ def menu_start_rejoin(cfg):
             log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
         time.sleep(LAUNCH_DELAY)
 
+    for idx, pkg in enumerate(pkgs):
+        resize_task_window(pkg, slots[idx])
+
     try:
         while True:
-            # Cek auto-restart berkala jika diaktifkan
             if restart_sec > 0 and (time.time() - last_periodic_restart) >= restart_sec:
                 for idx, pkg in enumerate(pkgs):
                     statuses[idx] = "Rejoining"
@@ -528,20 +583,22 @@ def menu_start_rejoin(cfg):
 # === TAMPILAN MENU UTAMA ===
 def show_banner_and_menu(cfg):
     os.system("clear")
-    pkgs_count = len(cfg.get("roblox_pkgs") or detect_roblox_packages())
+    pkgs = detect_roblox_packages() if len(cfg.get("roblox_pkgs", [])) < 3 else cfg["roblox_pkgs"]
+    if len(pkgs) >= 3 and cfg.get("roblox_pkgs") != pkgs:
+        cfg["roblox_pkgs"] = pkgs
+        save_config(cfg)
+
     map_display = cfg.get("place_id") or "Belum diatur"
     timer_display = f"{cfg.get('restart_minutes', 0)} Menit" if cfg.get("restart_minutes", 0) > 0 else "Mati"
     wh_display = "Aktif" if cfg.get("webhook_url") else "Mati"
 
     print(f"{C}=================================================={W}")
-    print(f"{G}  ____  _____     _  ___ ___ _   _   _____ ___   {W}")
-    print(f"{G} |  _ \\| ____|   | |/ _ \\_ _| \\ | | |___ // / \\  {W}")
-    print(f"{G} | |_) |  _|  _  | | | | | ||  \\| |   |_ \\\\ \\ /  {W}")
-    print(f"{G} |  _ <| |___| |_| | |_| | || |\\  |  ___) |\\ V   {W}")
-    print(f"{G} |_| \\_\\_____|\\___/ \\___/___|_| \\_| |____/  \\_/  {W}")
-    print(f"{C}       3-WINDOW CLOUD PHONE AUTO REJOIN CLI       {W}")
+    print(f"{G}       3-WINDOW CLOUD PHONE AUTO REJOIN CLI       {W}")
     print(f"{C}=================================================={W}")
-    print(f" Roblox Terdeteksi : {G}{pkgs_count}/3 APK{W}")
+    print(f" Roblox Terdeteksi : {G}{len(pkgs)}/3 APK{W}")
+    if pkgs:
+        for i, p in enumerate(pkgs, 1):
+            print(f"   - W{i}: {p}")
     print(f" Target Map ID     : {G}{map_display}{W}")
     print(f" Auto-Restart      : {Y}{timer_display}{W}  |  Webhook: {Y}{wh_display}{W}")
     print(f"{C}--------------------------------------------------{W}")
@@ -561,10 +618,6 @@ def main():
         sys.exit(1)
 
     cfg = load_config()
-    if not cfg.get("roblox_pkgs"):
-        cfg["roblox_pkgs"] = detect_roblox_packages()
-        save_config(cfg)
-
     while True:
         show_banner_and_menu(cfg)
         choice = input("\nPilih menu (1-7): ").strip()
