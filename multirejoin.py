@@ -16,9 +16,9 @@ DEFAULT_LAUNCHER_URL = "https://www.mediafire.com/file/y8m4nm8g0gpf33r/Smart+Lau
 
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
-CHECK_INTERVAL = 8
-LAUNCH_DELAY = 6
-LEFT_SIDEBAR_MARGIN = 55
+CHECK_INTERVAL = 6
+LAUNCH_DELAY = 5
+SIDEBAR_MARGIN = 48
 
 DISCONNECT_KEYWORDS = [
     "Disconnected",
@@ -192,12 +192,10 @@ def get_installed_packages(third_party_only=False):
 
 def detect_roblox_packages():
     all_3rd = get_installed_packages(third_party_only=True)
-    # Prioritas 1: Paket yang mengandung kata 'roblox' atau 'clien'
     rblx = sorted([p for p in all_3rd if ("roblox" in p.lower() or "clien" in p.lower()) and p not in EXCLUDED_PKGS])
     if len(rblx) >= 3:
         return rblx[:3]
 
-    # Prioritas 2: Semua aplikasi pihak ketiga selain Termux & Smart Launcher
     others = sorted([
         p for p in all_3rd
         if p not in EXCLUDED_PKGS and "ginlemon" not in p.lower() and "launcher" not in p.lower() and "ugphone" not in p.lower()
@@ -247,21 +245,37 @@ def enable_freeform_mode():
     run_cmd("settings put global force_resizable_activities 1")
     run_cmd("settings put secure force_resizable_activities 1")
     run_cmd("settings put global enable_non_resizable_multi_window 1")
-    run_cmd("wm density 180")
+
+
+def get_active_display_size():
+    disp = run_cmd("dumpsys window displays")
+    m = re.search(r"cur=(\d+)x(\d+)", disp)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    size_out = run_cmd("wm size")
+    match = re.findall(r"(\d+)x(\d+)", size_out)
+    return (int(match[-1][0]), int(match[-1][1])) if match else (1280, 720)
 
 
 def get_screen_slots():
-    size_out = run_cmd("wm size")
-    match = re.findall(r"(\d+)x(\d+)", size_out)
-    width, height = (int(match[-1][0]), int(match[-1][1])) if match else (720, 1280)
+    width, height = get_active_display_size()
     if width > height:
-        width, height = height, width
-    h_third = height // 3
-    return [
-        (LEFT_SIDEBAR_MARGIN, 0, width, h_third),
-        (LEFT_SIDEBAR_MARGIN, h_third, width, h_third * 2),
-        (LEFT_SIDEBAR_MARGIN, h_third * 2, width, height),
-    ]
+        # Mode Landscape (seperti tampilan UGPhone): bagi 3 kolom sejajar kiri-tengah-kanan
+        usable_w = width - SIDEBAR_MARGIN
+        w_third = usable_w // 3
+        return [
+            (SIDEBAR_MARGIN, 0, SIDEBAR_MARGIN + w_third, height),
+            (SIDEBAR_MARGIN + w_third, 0, SIDEBAR_MARGIN + (w_third * 2), height),
+            (SIDEBAR_MARGIN + (w_third * 2), 0, width, height),
+        ]
+    else:
+        # Mode Portrait: bagi 3 baris bertumpuk atas-tengah-bawah
+        h_third = height // 3
+        return [
+            (0, 0, width, h_third),
+            (0, h_third, width, h_third * 2),
+            (0, h_third * 2, width, height),
+        ]
 
 
 def get_task_id(pkg):
@@ -280,7 +294,6 @@ def resize_task_window(pkg, bounds):
     tid = get_task_id(pkg)
     if not tid:
         return False
-    # Paksa masuk windowingMode 5 (Freeform) lalu atur koordinatnya
     run_cmd(f"am task set-windowing-mode {tid} 5")
     run_cmd(f"cmd activity task set-windowing-mode {tid} 5")
     time.sleep(0.3)
@@ -295,24 +308,24 @@ def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
         time.sleep(1.5)
 
     if deep_link:
-        # Buka langsung ke map target dalam mode Freeform
-        run_cmd(f'am start -a android.intent.action.VIEW -d "{deep_link}" -p {pkg} --windowingMode 5')
+        # Package target diletakkan langsung di argumen terakhir TANPA flag -p
+        run_cmd(f'am start --windowingMode 5 -a android.intent.action.VIEW -d "{deep_link}" {pkg}')
     else:
-        # Buka aplikasi Roblox saja menggunakan nama Activity resminya
         act = get_launcher_activity(pkg)
-        res = run_cmd(f"am start -n {act} --windowingMode 5")
+        res = run_cmd(f"am start --windowingMode 5 -n {act}")
         if "Error" in res:
             run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
-    time.sleep(3.5)
+    time.sleep(3.0)
     resize_task_window(pkg, bounds)
 
 
-def is_running(pkg):
-    if run_cmd(f"pidof {pkg}") != "":
-        return True
-    out = run_cmd(f"ps -A | grep -F '{pkg}' | grep -v grep")
-    return out != ""
+def is_app_active(pkg):
+    # 1. Cek proses utama dengan pidof (tanpa grep agar tidak mendeteksi diri sendiri)
+    if run_cmd(f"pidof {pkg}") == "":
+        return False
+    # 2. Pastikan Task/Jendela aplikasi benar-benar masih terbuka (belum di-close/swipe)
+    return get_task_id(pkg) is not None
 
 
 def get_latest_log(pkg):
@@ -418,11 +431,10 @@ def menu_open_tile_only(cfg):
         open_and_tile_roblox(pkg, slots[idx], deep_link=None, force_restart=True)
         time.sleep(LAUNCH_DELAY)
 
-    # Rapikan ulang posisi ketiga jendela sekali lagi setelah semua terbuka
     for idx, pkg in enumerate(pkgs):
         resize_task_window(pkg, slots[idx])
 
-    log("OK", "3 jendela Roblox sudah tertata atas-tengah-bawah. Silakan buat/login akun manual.")
+    log("OK", "3 jendela Roblox sudah dibuka & dirapikan. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -513,7 +525,7 @@ def menu_start_rejoin(cfg):
 
     for idx, pkg in enumerate(pkgs):
         render_status_table(pkgs, counts, statuses, place_id, start_ts)
-        open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=False)
+        open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
         statuses[idx] = "Running"
         lf = get_latest_log(pkg)
         if lf and os.path.exists(lf):
@@ -539,9 +551,9 @@ def menu_start_rejoin(cfg):
                 need_rejoin = False
                 reason = ""
 
-                if not is_running(pkg):
+                if not is_app_active(pkg):
                     need_rejoin = True
-                    reason = "Force Close"
+                    reason = "Force Close / Tertutup"
                 else:
                     curr_log = get_latest_log(pkg)
                     if curr_log:
