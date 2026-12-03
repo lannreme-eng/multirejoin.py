@@ -5,6 +5,7 @@ import sys
 import time
 import json
 import glob
+import shlex
 import hashlib
 import urllib.request
 import subprocess
@@ -40,8 +41,33 @@ EXCLUDED_PKGS = {
 G, Y, R, C, W = "\033[92m", "\033[93m", "\033[91m", "\033[96m", "\033[0m"
 
 
+# === HELPER SHELL ===
+def run_rc(cmd, timeout=25):
+    """Kembalikan (returncode, output). Aman dari hang."""
+    try:
+        res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        return res.returncode, (res.stdout or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except Exception as e:
+        return 1, str(e)
+
+
 def run_cmd(cmd):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+    return run_rc(cmd)[1]
+
+
+def get_sdk():
+    out = run_cmd("getprop ro.build.version.sdk")
+    return int(out) if out.isdigit() else 30
+
+
+def am_failed(out):
+    low = out.lower()
+    return any(k in low for k in (
+        "error", "exception", "unable to resolve",
+        "does not exist", "aborted", "permission denial"))
 
 
 def normalize_url(url):
@@ -231,12 +257,22 @@ def set_default_launcher(launcher_pkg):
 
 
 def get_launcher_activity(pkg):
-    out = run_cmd(f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}")
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if "/" in line and not line.lower().startswith("priority"):
-            return line
-    return f"{pkg}/com.roblox.client.startup.ActivitySplash"
+    for c in (
+        f"cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg}",
+        f"pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg}",
+    ):
+        out = run_cmd(c)
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith(pkg + "/"):
+                return line
+    out = run_cmd(f"dumpsys package {pkg}")
+    idx = out.find("android.intent.action.MAIN:")
+    if idx != -1:
+        m = re.search(rf"{re.escape(pkg)}/[\w.$]+", out[idx:])
+        if m:
+            return m.group(0)
+    return ""
 
 
 # === PENGATUR FREEFORM MULTI-WINDOW & TATA LETAK ===
@@ -260,7 +296,7 @@ def get_active_display_size():
 def get_screen_slots():
     width, height = get_active_display_size()
     if width > height:
-        # Mode Landscape (seperti tampilan UGPhone): bagi 3 kolom sejajar kiri-tengah-kanan
+        # Landscape: bagi 3 kolom kiri-tengah-kanan
         usable_w = width - SIDEBAR_MARGIN
         w_third = usable_w // 3
         return [
@@ -269,7 +305,7 @@ def get_screen_slots():
             (SIDEBAR_MARGIN + (w_third * 2), 0, width, height),
         ]
     else:
-        # Mode Portrait: bagi 3 baris bertumpuk atas-tengah-bawah
+        # Portrait: bagi 3 baris atas-tengah-bawah
         h_third = height // 3
         return [
             (0, 0, width, h_third),
@@ -278,28 +314,123 @@ def get_screen_slots():
         ]
 
 
+# (regex, indeks_grup_task_id, indeks_grup_package)
+TASK_PATTERNS = [
+    (re.compile(r"taskId=(\d+):\s*([\w.]+)/"), 1, 2),
+    (re.compile(r"ActivityRecord\{[0-9a-f]+ u\d+ ([\w.]+)/\S+ t(\d+)\}"), 2, 1),
+    (re.compile(r"Task(?:Record)?\{[0-9a-f]+ #(\d+)[^}]*?\bA=(?:\d+:)?([\w.]+)"), 1, 2),
+]
+
+
 def get_task_id(pkg):
-    for cmd in ("dumpsys activity activities", "am stack list"):
+    for cmd in ("am stack list", "dumpsys activity activities"):
         out = run_cmd(cmd)
-        for line in out.splitlines():
-            if pkg in line and ("Task{" in line or "taskId=" in line):
-                m = re.search(r"#(\d+)", line) or re.search(r"taskId=(\d+)", line)
-                if m:
-                    return m.group(1)
+        found = []
+        for rx, g_id, g_pkg in TASK_PATTERNS:
+            for m in rx.finditer(out):
+                if m.group(g_pkg) == pkg:
+                    found.append(int(m.group(g_id)))
+        if found:
+            return str(max(found))
+    return None
+
+
+def get_task_bounds(tid):
+    out = run_cmd("am stack list")
+    m = re.search(rf"taskId={tid}:.*?bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", out)
+    return tuple(int(v) for v in m.groups()) if m else None
+
+
+def is_process_alive(pkg):
+    rc, out = run_rc(f"pidof {pkg}")
+    if out and all(t.isdigit() for t in out.split()):
+        return True
+    if rc == 1 and not out:
+        return False
+    # pidof tidak tersedia -> fallback ps
+    rc, out = run_rc("ps -A 2>/dev/null || ps")
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[-1] == pkg:
+            return True
+    return False
+
+
+def is_app_active(pkg):
+    return is_process_alive(pkg)
+
+
+def wait_process(pkg, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        if is_process_alive(pkg):
+            return True
+        time.sleep(1)
+    return False
+
+
+def wait_for_task(pkg, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        if is_process_alive(pkg):
+            tid = get_task_id(pkg)
+            if tid:
+                return tid
+        time.sleep(1)
     return None
 
 
 def resize_task_window(pkg, bounds):
     x1, y1, x2, y2 = bounds
-    tid = get_task_id(pkg)
+    tid = wait_for_task(pkg)
     if not tid:
+        log("WARN", f"Task {pkg} tidak ditemukan, resize dilewati.")
         return False
-    run_cmd(f"am task set-windowing-mode {tid} 5")
-    run_cmd(f"cmd activity task set-windowing-mode {tid} 5")
-    time.sleep(0.3)
-    run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
-    run_cmd(f"cmd activity task resize {tid} {x1} {y1} {x2} {y2}")
-    return True
+    b = None
+    for _ in range(3):
+        out = run_cmd(f"am task resize {tid} {x1} {y1} {x2} {y2}")
+        if am_failed(out):
+            out = run_cmd(f"am task resize {tid} {x1},{y1},{x2},{y2}")
+        time.sleep(0.8)
+        b = get_task_bounds(tid)
+        if b is None:
+            if not am_failed(out):
+                return True  # tidak bisa diverifikasi, anggap OK
+            continue
+        if all(abs(b[i] - bounds[i]) <= 6 for i in range(4)):
+            return True
+    log("WARN", f"{pkg}: bounds sekarang {b}, target {bounds}. "
+                "Kemungkinan freeform belum aktif (coba restart cloud phone sekali).")
+    return False
+
+
+def launch_app(pkg, deep_link, freeform):
+    wm = "--windowingMode 5 " if freeform else ""
+    act = get_launcher_activity(pkg)
+    attempts = []  # (perintah, hanya_buka_app)
+    if deep_link:
+        base = f"am start --user 0 {wm}-a android.intent.action.VIEW -d {shlex.quote(deep_link)}"
+        attempts.append((f"{base} -n {pkg}/com.roblox.client.ActivityProtocolLaunch", False))
+        attempts.append((f"{base} {pkg}", False))
+        if act:
+            attempts.append((f"{base} -n {act}", False))
+    if act:
+        attempts.append((f"am start --user 0 {wm}-n {act}", True))
+    attempts.append((f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", True))
+
+    for cmd, plain in attempts:
+        rc, out = run_rc(cmd)
+        if rc != 0 or am_failed(out):
+            last = out.splitlines()[-1][:100] if out else f"rc={rc}"
+            log("WARN", f"{pkg}: gagal ({last})")
+            continue
+        if wait_process(pkg, 15):
+            if plain and deep_link:
+                # app terbuka tanpa map -> kirim deep link menyusul
+                time.sleep(6)
+                run_cmd(f"am start --user 0 -a android.intent.action.VIEW -d {shlex.quote(deep_link)} {pkg}")
+            return True
+    return False
 
 
 def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
@@ -307,29 +438,26 @@ def open_and_tile_roblox(pkg, bounds, deep_link=None, force_restart=False):
         run_cmd(f"am force-stop {pkg}")
         time.sleep(1.5)
 
-    if deep_link:
-        # Package target diletakkan langsung di argumen terakhir TANPA flag -p
-        run_cmd(f'am start --windowingMode 5 -a android.intent.action.VIEW -d "{deep_link}" {pkg}')
-    else:
-        act = get_launcher_activity(pkg)
-        res = run_cmd(f"am start --windowingMode 5 -n {act}")
-        if "Error" in res:
-            run_cmd(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
-
-    time.sleep(3.0)
-    resize_task_window(pkg, bounds)
-
-
-def is_app_active(pkg):
-    # 1. Cek proses utama dengan pidof (tanpa grep agar tidak mendeteksi diri sendiri)
-    if run_cmd(f"pidof {pkg}") == "":
+    freeform = get_sdk() >= 26
+    ok = launch_app(pkg, deep_link, freeform)
+    if not ok and freeform:
+        ok = launch_app(pkg, deep_link, False)
+    if not ok:
+        log("ERR", f"{pkg} gagal dibuka. Kirim output WARN di atas untuk dianalisis.")
         return False
-    # 2. Pastikan Task/Jendela aplikasi benar-benar masih terbuka (belum di-close/swipe)
-    return get_task_id(pkg) is not None
+    resize_task_window(pkg, bounds)
+    return True
 
 
 def get_latest_log(pkg):
-    files = glob.glob(f"/data/data/{pkg}/files/appData/logs/*.log") + glob.glob(f"/sdcard/Android/data/{pkg}/files/appData/logs/*.log")
+    files = []
+    for p in (
+        f"/data/data/{pkg}/files/appData/logs/*.log",
+        f"/sdcard/Android/data/{pkg}/files/appData/logs/*.log",
+        f"/data/data/{pkg}/files/logs/*.log",
+        f"/sdcard/Android/data/{pkg}/files/logs/*.log",
+    ):
+        files += glob.glob(p)
     return max(files, key=os.path.getmtime) if files else None
 
 
@@ -355,12 +483,13 @@ def parse_target_link(raw):
         return raw, f"roblox://placeId={raw}"
     m_share = re.search(r"roblox\.com/share\?code=([a-zA-Z0-9_-]+)", raw)
     if m_share:
-        return "PrivateServer", raw
+        return "PrivateServer", f"roblox://navigation/share_links?code={m_share.group(1)}&type=Server"
     m_game = re.search(r"/games/(\d+)", raw) or re.search(r"placeId=(\d+)", raw)
     if m_game:
         pid = m_game.group(1)
-        if "privateServerLinkCode=" in raw:
-            return pid, raw
+        m_code = re.search(r"privateServerLinkCode=([0-9A-Za-z_-]+)", raw)
+        if m_code:
+            return pid, f"roblox://placeId={pid}&linkCode={m_code.group(1)}"
         return pid, f"roblox://placeId={pid}"
     return None, None
 
@@ -434,7 +563,7 @@ def menu_open_tile_only(cfg):
     for idx, pkg in enumerate(pkgs):
         resize_task_window(pkg, slots[idx])
 
-    log("OK", "3 jendela Roblox sudah dibuka & dirapikan. Silakan buat/login akun manual.")
+    log("OK", "Proses buka & rapikan selesai. Silakan buat/login akun manual.")
     input("\nTekan Enter untuk kembali ke menu...")
 
 
@@ -486,7 +615,7 @@ def render_status_table(pkgs, counts, statuses, place_id, start_ts):
     for i, pkg in enumerate(pkgs):
         short_pkg = (pkg[:22] + "..") if len(pkg) > 24 else pkg.ljust(24)
         st = statuses[i]
-        st_color = G if st == "Running" else (Y if st == "Rejoining" else R)
+        st_color = G if st == "Running" else (Y if st in ("Rejoining", "Starting") else R)
         print(f"|   W{i+1}   | {short_pkg} |  {str(counts[i]).rjust(3)}x  | {st_color}{st.ljust(11)}{W} |")
     print("+--------+--------------------------+--------+-------------+")
     print(f"{Y}Tekan CTRL + C untuk berhenti dan kembali ke menu utama.{W}\n")
@@ -525,8 +654,8 @@ def menu_start_rejoin(cfg):
 
     for idx, pkg in enumerate(pkgs):
         render_status_table(pkgs, counts, statuses, place_id, start_ts)
-        open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
-        statuses[idx] = "Running"
+        ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+        statuses[idx] = "Running" if ok else "Gagal"
         lf = get_latest_log(pkg)
         if lf and os.path.exists(lf):
             log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
@@ -542,8 +671,8 @@ def menu_start_rejoin(cfg):
                     statuses[idx] = "Rejoining"
                     counts[idx] += 1
                     render_status_table(pkgs, counts, statuses, place_id, start_ts)
-                    open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
-                    statuses[idx] = "Running"
+                    ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    statuses[idx] = "Running" if ok else "Gagal"
                     time.sleep(LAUNCH_DELAY)
                 last_periodic_restart = time.time()
 
@@ -575,8 +704,8 @@ def menu_start_rejoin(cfg):
                     counts[idx] += 1
                     render_status_table(pkgs, counts, statuses, place_id, start_ts)
                     send_webhook(webhook, f"⚠️ **Window {idx+1}** (`{pkg}`) terkena **{reason}**. Rejoin ke-{counts[idx]}...")
-                    open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
-                    statuses[idx] = "Running"
+                    ok = open_and_tile_roblox(pkg, slots[idx], deep_link=deep_link, force_restart=True)
+                    statuses[idx] = "Running" if ok else "Gagal"
                     lf = get_latest_log(pkg)
                     if lf and os.path.exists(lf):
                         log_positions[idx] = {"file": lf, "pos": os.path.getsize(lf)}
