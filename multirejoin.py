@@ -13,7 +13,7 @@ from datetime import datetime
 
 # === KONFIGURASI LINK DEFAULT ===
 DEFAULT_GOFILE_URL = "https://gofile.io/d/54Y9FfVM"
-DEFAULT_LAUNCHER_URL = "https://www.mediafire.com/file/y8m4nm8g0gpf33r/Smart+Launcher+v6.6+build+018+(Premium).apk/file"
+DEFAULT_LAUNCHER_URL = "https://gofile.io/d/c06000ca-1f3e-4e70-9a67-8a2b2b373b5f"
 
 CONFIG_FILE = "/sdcard/Download/multirejoin_config.json"
 USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -80,13 +80,7 @@ def normalize_url(url):
 
 
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {
+    cfg = {
         "gofile_url": DEFAULT_GOFILE_URL,
         "launcher_url": DEFAULT_LAUNCHER_URL,
         "roblox_pkgs": [],
@@ -95,6 +89,16 @@ def load_config():
         "restart_minutes": 0,
         "webhook_url": "",
     }
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    # Link MediaFire lama sudah error -> otomatis diganti ke default Gofile
+    if "mediafire.com" in cfg.get("launcher_url", ""):
+        cfg["launcher_url"] = DEFAULT_LAUNCHER_URL
+    return cfg
 
 
 def save_config(cfg):
@@ -158,7 +162,8 @@ def get_gofile_guest_token():
 
 
 def fetch_gofile_apks(folder_url, max_files=3):
-    m = re.search(r"gofile\.io/d/([a-zA-Z0-9]+)", folder_url)
+    # ID folder bisa berupa kode pendek atau UUID (pakai tanda minus)
+    m = re.search(r"gofile\.io/d/([a-zA-Z0-9-]+)", folder_url)
     if not m:
         raise ValueError("Format link folder Gofile tidak valid.")
     content_id = m.group(1)
@@ -207,6 +212,18 @@ def download_file(url, dest_path, label, gofile_token=None):
         return False
     log("OK", f"{label} selesai ({os.path.getsize(dest_path) // (1024 * 1024)} MB).")
     return True
+
+
+def download_launcher(launcher_url, dest):
+    """Unduh APK launcher dari folder Gofile, MediaFire, atau link langsung."""
+    if "gofile.io/d/" in launcher_url:
+        apks, token = fetch_gofile_apks(launcher_url, max_files=None)
+        if not apks:
+            raise RuntimeError("Tidak ada file .apk di folder Gofile launcher.")
+        pick = next((a for a in apks if "launcher" in a[0].lower()), apks[0])
+        return download_file(pick[1], dest, f"Launcher ({pick[0]})", gofile_token=token)
+    direct = resolve_mediafire_url(launcher_url) if "mediafire.com" in launcher_url else launcher_url
+    return download_file(direct, dest, "Smart Launcher")
 
 
 # === DETEKSI PAKET & AKTIVITAS LAUNCHER ===
@@ -497,10 +514,10 @@ def parse_target_link(raw):
 # === FITUR TIAP MENU ===
 def menu_auto_setup_apk(cfg):
     print(f"\n{C}--- [2] AUTO DOWNLOAD & INSTALL 4 APK ---{W}")
-    gf_in = input("Link Folder Gofile [Enter = default]: ").strip()
+    gf_in = input("Link Folder Gofile Roblox [Enter = default]: ").strip()
     gofile_url = normalize_url(gf_in) if gf_in else cfg.get("gofile_url", DEFAULT_GOFILE_URL)
 
-    lnc_in = input("Link APK Launcher [Enter = Smart Launcher default]: ").strip()
+    lnc_in = input("Link Folder Gofile Launcher [Enter = default]: ").strip()
     launcher_url = normalize_url(lnc_in) if lnc_in else cfg.get("launcher_url", DEFAULT_LAUNCHER_URL)
 
     dl_dir = "/sdcard/Download/AutoRejoinAPK"
@@ -524,8 +541,7 @@ def menu_auto_setup_apk(cfg):
     if launcher_url:
         lnc_dest = os.path.join(dl_dir, "launcher.apk")
         try:
-            direct_lnc = resolve_mediafire_url(launcher_url) if "mediafire.com" in launcher_url else launcher_url
-            if download_file(direct_lnc, lnc_dest, "Smart Launcher"):
+            if download_launcher(launcher_url, lnc_dest):
                 l_pkg = install_apk_and_detect_pkg(lnc_dest, "Smart Launcher")
                 set_default_launcher(l_pkg)
         except Exception as e:
